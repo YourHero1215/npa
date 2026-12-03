@@ -36,9 +36,21 @@ async function apiFetch<T>(
     headers: reqHeaders,
   });
 
-  const data = (await res.json().catch(() => ({}))) as T & { error?: string };
+  const contentType = res.headers.get('content-type') || '';
+  if (!contentType.toLowerCase().includes('application/json')) {
+    throw new Error(
+      res.ok
+        ? 'Database API server is unavailable on this deployment.'
+        : `Request failed (${res.status})`,
+    );
+  }
+
+  const data = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
   if (!res.ok) {
-    throw new Error(data.error || `Request failed (${res.status})`);
+    throw new Error(data?.error || `Request failed (${res.status})`);
+  }
+  if (!data || typeof data !== 'object') {
+    throw new Error('Invalid response from database API server.');
   }
   return data;
 }
@@ -47,20 +59,28 @@ export async function registerAccount(
   username: string,
   password: string,
 ): Promise<{ user: ArcadeUser; token: string }> {
-  return apiFetch<{ user: ArcadeUser; token: string }>('/api/auth/register', {
+  const res = await apiFetch<{ user?: ArcadeUser; token?: string }>('/api/auth/register', {
     method: 'POST',
     body: JSON.stringify({ username: sanitizeCustomUsername(username), password }),
   });
+  if (!res.user || !res.token) {
+    throw new Error('Database API server returned an incomplete account response.');
+  }
+  return { user: res.user, token: res.token };
 }
 
 export async function loginAccount(
   username: string,
   password: string,
 ): Promise<{ user: ArcadeUser; token: string }> {
-  return apiFetch<{ user: ArcadeUser; token: string }>('/api/auth/login', {
+  const res = await apiFetch<{ user?: ArcadeUser; token?: string }>('/api/auth/login', {
     method: 'POST',
     body: JSON.stringify({ username: sanitizeCustomUsername(username), password }),
   });
+  if (!res.user || !res.token) {
+    throw new Error('Database API server returned an incomplete sign-in response.');
+  }
+  return { user: res.user, token: res.token };
 }
 
 export async function fetchCommunityScores(
