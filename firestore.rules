@@ -1,0 +1,269 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global Safety Net (Default-Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isAdmin() {
+      return isVerifiedUser()
+        && (
+          ('email' in request.auth.token && request.auth.token.email.lower() == 'caspergoers@gmail.com')
+          || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        );
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function isValidGameId(gameId) {
+      return gameId is string && gameId.size() >= 2 && gameId.size() <= 64 && gameId.matches('^[a-z0-9-]+$');
+    }
+
+    function isValidCommunityRecord(data, gameId) {
+      return data.keys().hasAll(['gameId', 'bestScore', 'holderUid', 'holderName', 'playerCount', 'updatedAt'])
+        && data.keys().hasOnly(['gameId', 'bestScore', 'holderUid', 'holderName', 'playerCount', 'updatedAt'])
+        && data.gameId is string
+        && data.gameId == gameId
+        && isValidGameId(data.gameId)
+        && data.bestScore is int
+        && data.bestScore >= 0
+        && data.bestScore <= 10000000
+        && data.holderUid is string
+        && (data.holderUid == '' || isValidId(data.holderUid))
+        && data.holderName is string
+        && data.holderName.size() >= 0
+        && data.holderName.size() <= 60
+        && data.playerCount is int
+        && data.playerCount >= 0
+        && data.playerCount <= 10000000
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidPlayerScore(data, gameId, userId) {
+      return data.keys().hasAll(['userId', 'gameId', 'bestScore', 'plays', 'totalScore', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'gameId', 'bestScore', 'plays', 'totalScore', 'updatedAt'])
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.gameId is string
+        && data.gameId == gameId
+        && isValidGameId(data.gameId)
+        && data.bestScore is int
+        && data.bestScore >= 0
+        && data.bestScore <= 10000000
+        && data.plays is int
+        && data.plays >= 1
+        && data.plays <= 1000000
+        && data.totalScore is int
+        && data.totalScore >= 0
+        && data.totalScore <= 1000000000
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    function isValidUserProfile(data, userId) {
+      return data.keys().hasAll(['userId', 'username', 'updatedAt'])
+        && data.keys().hasOnly(['userId', 'username', 'updatedAt'])
+        && data.userId is string
+        && data.userId == request.auth.uid
+        && data.userId == userId
+        && isValidId(data.userId)
+        && data.username is string
+        && data.username.size() >= 2
+        && data.username.size() <= 24
+        && data.updatedAt is timestamp
+        && data.updatedAt == request.time;
+    }
+
+    match /communityScores/{gameId} {
+      // Public leaderboard contains zero PII (display label + numeric scores only)
+      allow get: if isValidGameId(gameId);
+      allow list: if existing().bestScore >= 0;
+
+      allow create: if isVerifiedUser()
+        && isValidGameId(gameId)
+        && isValidCommunityRecord(incoming(), gameId)
+        && incoming().holderUid == request.auth.uid
+        && incoming().playerCount == 1
+        && existsAfter(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid));
+
+      allow update: if isVerifiedUser()
+        && isValidGameId(gameId)
+        && isValidCommunityRecord(incoming(), gameId)
+        && (
+          // Action 6: Admin globally clears any community record (Konami 'b d' reset, including legacy docs)
+          (
+            isAdmin()
+            && incoming().holderUid == ''
+            && incoming().holderName == ''
+            && incoming().bestScore == 0
+            && incoming().playerCount == 0
+          )
+          ||
+          (
+            incoming().gameId == existing().gameId
+            && (
+              // Action 1: Beat existing community record (new or returning player)
+              (
+                incoming().bestScore > existing().bestScore
+                && incoming().holderUid == request.auth.uid
+                && (
+                  (
+                    exists(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid))
+                    && incoming().playerCount == existing().playerCount
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['bestScore', 'holderUid', 'holderName', 'updatedAt'])
+                  )
+                  || (
+                    !exists(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid))
+                    && existsAfter(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid))
+                    && incoming().playerCount == existing().playerCount + 1
+                    && incoming().diff(existing()).affectedKeys().hasOnly(['bestScore', 'holderUid', 'holderName', 'playerCount', 'updatedAt'])
+                  )
+                )
+              )
+              ||
+              // Action 2: First-time player participates without beating existing record
+              (
+                !exists(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid))
+                && existsAfter(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid))
+                && incoming().bestScore == existing().bestScore
+                && incoming().holderUid == existing().holderUid
+                && incoming().holderName == existing().holderName
+                && incoming().playerCount == existing().playerCount + 1
+                && incoming().diff(existing()).affectedKeys().hasOnly(['playerCount', 'updatedAt'])
+              )
+              ||
+              // Action 3: Current record holder updates their public username
+              (
+                existing().holderUid == request.auth.uid
+                && incoming().holderUid == existing().holderUid
+                && incoming().bestScore == existing().bestScore
+                && incoming().playerCount == existing().playerCount
+                && incoming().diff(existing()).affectedKeys().hasOnly(['holderName', 'updatedAt'])
+              )
+              ||
+              // Action 4: Current record holder (or orphaned legacy Anonymous Elf record) clears their community record (Konami 'b s' reset)
+              (
+                (existing().holderUid == request.auth.uid || (existing().holderUid == '' && existing().holderName == 'Anonymous Elf'))
+                && incoming().holderUid == ''
+                && incoming().holderName == ''
+                && incoming().bestScore == 0
+                && !existsAfter(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid))
+                && incoming().playerCount == (
+                  exists(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid))
+                    ? (existing().playerCount > 0 ? existing().playerCount - 1 : 0)
+                    : existing().playerCount
+                )
+                && incoming().diff(existing()).affectedKeys().hasOnly(['bestScore', 'holderUid', 'holderName', 'playerCount', 'updatedAt'])
+              )
+              ||
+              // Action 5: Player deletes playerScores doc decreasing playerCount
+              (
+                !existsAfter(/databases/$(database)/documents/communityScores/$(gameId)/playerScores/$(request.auth.uid))
+                && incoming().bestScore == existing().bestScore
+                && incoming().holderUid == existing().holderUid
+                && incoming().holderName == existing().holderName
+                && incoming().playerCount == (existing().playerCount > 0 ? existing().playerCount - 1 : 0)
+                && incoming().diff(existing()).affectedKeys().hasOnly(['playerCount', 'updatedAt'])
+              )
+            )
+          )
+        );
+
+      allow delete: if isAdmin() && isValidId(gameId);
+
+      match /playerScores/{userId} {
+        allow get: if isVerifiedUser()
+          && isValidGameId(gameId)
+          && isValidId(userId)
+          && request.auth.uid == userId;
+
+        allow list: if isVerifiedUser()
+          && existing().userId == request.auth.uid;
+
+        allow create: if isVerifiedUser()
+          && isValidGameId(gameId)
+          && isValidId(userId)
+          && request.auth.uid == userId
+          && isValidPlayerScore(incoming(), gameId, userId)
+          && incoming().plays == 1
+          && existsAfter(/databases/$(database)/documents/communityScores/$(gameId));
+
+        allow update: if isVerifiedUser()
+          && isValidGameId(gameId)
+          && isValidId(userId)
+          && request.auth.uid == userId
+          && isValidPlayerScore(incoming(), gameId, userId)
+          && incoming().userId == existing().userId
+          && incoming().gameId == existing().gameId
+          && incoming().bestScore >= existing().bestScore
+          && incoming().plays == existing().plays + 1
+          && incoming().totalScore >= existing().totalScore
+          && incoming().diff(existing()).affectedKeys().hasOnly(['bestScore', 'plays', 'totalScore', 'updatedAt'])
+          && existsAfter(/databases/$(database)/documents/communityScores/$(gameId));
+
+        allow delete: if isVerifiedUser()
+          && isValidGameId(gameId)
+          && isValidId(userId)
+          && request.auth.uid == userId;
+      }
+    }
+
+    match /{path=**}/playerScores/{userId} {
+      allow list: if isVerifiedUser()
+        && existing().userId == request.auth.uid;
+    }
+
+    match /profiles/{userId} {
+      allow get: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId;
+
+      allow list: if false;
+
+      allow create: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId);
+
+      allow update: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId
+        && isValidUserProfile(incoming(), userId)
+        && incoming().userId == existing().userId
+        && incoming().diff(existing()).affectedKeys().hasOnly(['username', 'updatedAt']);
+
+      allow delete: if false;
+    }
+
+    match /admins/{userId} {
+      allow get: if isVerifiedUser()
+        && isValidId(userId)
+        && request.auth.uid == userId;
+
+      allow list: if false;
+      allow create, update, delete: if false;
+    }
+  }
+}

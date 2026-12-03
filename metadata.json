@@ -1,0 +1,8 @@
+{
+  "name": "Remix North Pole Arcade",
+  "description": "Ten tactile mini-games crafted for instant play, high-score chasing, and 3-game gauntlet runs.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

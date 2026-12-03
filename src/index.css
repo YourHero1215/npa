@@ -1,0 +1,96 @@
+@import "tailwindcss";
+
+@theme {
+  --font-display: "Fredoka", ui-rounded, system-ui, sans-serif;
+  --font-sans: "Plus Jakarta Sans", ui-sans-serif, system-ui, sans-serif;
+  --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, monospace;
+}
+
+@layer base {
+  html {
+    color-scheme: light;
+  }
+
+  body {
+    font-family: var(--font-sans);
+    background-color: #eaf5fc;
+    background-image:
+      radial-gradient(circle at 12% 8%, rgba(11, 122, 209, 0.14), transparent 36%),
+      radial-gradient(circle at 88% 6%, rgba(217, 43, 43, 0.08), transparent 32%),
+      radial-gradient(rgba(11, 122, 209, 0.1) 1.5px, transparent 1.5px);
+    background-size: 100% 100%, 100% 100%, 28px 28px;
+    color: #15294b;
+  }
+
+  h1,
+  h2,
+  h3,
+  .font-display {
+    font-family: var(--font-display);
+  }
+
+  .font-mono-num {
+    font-family: var(--font-mono);
+    font-variant-numeric: tabular-nums;
+  }
+}
+
+.candy-stripe {
+  background-image: repeating-linear-gradient(
+    -45deg,
+    #d92b2b,
+    #d92b2b 10px,
+    #ffffff 10px,
+    #ffffff 20px,
+    #128047 20px,
+    #128047 30px,
+    #ffffff 30px,
+    #ffffff 40px
+  );
+}
+
+.santa-card {
+  background-color: #ffffff;
+  border: 2px solid #cfe6f5;
+  box-shadow: 0 10px 24px -14px rgba(15, 66, 114, 0.25);
+}
+
+/* Enhanced Arcade Gameplay Stage Sizing */
+.arcade-stage-viewport {
+  width: 100%;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+}
+
+/* Ensure canvas games expand generously across desktop and mobile screens */
+.arcade-stage-viewport canvas {
+  max-width: min(1280px, 95vw) !important;
+  max-height: min(86vh, 960px) !important;
+  object-fit: contain;
+}
+
+/* Ensure DOM-based game boards (grids, cards, chalkboards) scale up cleanly */
+.arcade-stage-viewport > div {
+  width: 100% !important;
+  max-width: min(740px, 80vh, 94vw) !important;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+}
+
+/* If a wrapper div contains a canvas (e.g. CarolTiles, SleighTetris, StackTower), let the div expand to match the canvas */
+.arcade-stage-viewport > div:has(canvas) {
+  max-width: min(1280px, 95vw) !important;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
