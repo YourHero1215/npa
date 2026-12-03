@@ -1,8 +1,7 @@
-import React, { useCallback, useLayoutEffect, useRef, useState } from 'react';
-import { User } from 'firebase/auth';
+import React, { useCallback, useEffect, useLayoutEffect, useRef, useState } from 'react';
 import { ArrowLeft, Crown, LogIn, RotateCcw, Shuffle, Trophy, Volume2, VolumeX } from 'lucide-react';
+import { ArcadeUser } from '../api';
 import { GAME_MAP } from '../data/games';
-import { submitScoreToFirebase } from '../firebase';
 import { CommunityRecord, GameId, GameStats } from '../types/arcade';
 import { sound } from '../utils/sound';
 import { OrbitDash } from '../games/OrbitDash';
@@ -44,9 +43,10 @@ interface GameStageProps {
   stats: GameStats;
   communityRecord?: CommunityRecord;
   username?: string;
-  user: User | null;
+  user: ArcadeUser | null;
   authBusy: boolean;
-  onSignIn: () => Promise<User | null>;
+  onOpenSignIn: () => void;
+  onSubmitPendingScore: (gameId: GameId, score: number) => void;
   onRecordScore: (gameId: GameId, score: number) => void;
   onPlayRandom: () => void;
   onExit: () => void;
@@ -63,7 +63,8 @@ export const GameStage: React.FC<GameStageProps> = ({
   username,
   user,
   authBusy,
-  onSignIn,
+  onOpenSignIn,
+  onSubmitPendingScore,
   onRecordScore,
   onPlayRandom,
   onExit,
@@ -84,6 +85,16 @@ export const GameStage: React.FC<GameStageProps> = ({
   const communityBest = communityRecord ? communityRecord.bestScore : (user ? 0 : stats.bestScore);
   const startCommunityBestRef = useRef(communityBest);
   const stageViewportRef = useRef<HTMLDivElement | null>(null);
+  const prevUserRef = useRef<ArcadeUser | null>(user);
+
+  useEffect(() => {
+    const wasSignedOut = !prevUserRef.current;
+    prevUserRef.current = user;
+    if (wasSignedOut && user && phase === 'GAME_OVER' && !postedAfterSignIn && finalScore > 0) {
+      setPostedAfterSignIn(true);
+      onSubmitPendingScore(gameId, finalScore);
+    }
+  }, [user, phase, postedAfterSignIn, finalScore, gameId, onSubmitPendingScore]);
 
   useLayoutEffect(() => {
     if (phase !== 'PLAYING') return;
@@ -486,23 +497,12 @@ export const GameStage: React.FC<GameStageProps> = ({
               {!user && !postedAfterSignIn && (
                 <div className="mb-5 p-3 rounded-2xl bg-[#EAF5FC] border border-[#CFE6F5] flex items-center justify-between gap-3 text-left">
                   <span className="text-xs font-medium text-[#15294B]">
-                    Sign in with Google to save your score to the global Firebase leaderboard.
+                    Sign in or create an account to save your score to the global leaderboard.
                   </span>
                   <button
                     type="button"
                     disabled={authBusy}
-                    onClick={() => {
-                      void onSignIn().then((signedUser) => {
-                        if (signedUser && signedUser.emailVerified && finalScore > 0) {
-                          setPostedAfterSignIn(true);
-                          void submitScoreToFirebase(gameId, signedUser, finalScore, {
-                            username,
-                          }).catch((err) => {
-                            console.error('Failed to submit score after sign in:', err);
-                          });
-                        }
-                      });
-                    }}
+                    onClick={onOpenSignIn}
                     className="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl bg-[#0B7AD1] text-white text-xs font-bold hover:brightness-110 transition-all cursor-pointer whitespace-nowrap shrink-0"
                   >
                     <LogIn className="w-3.5 h-3.5" />

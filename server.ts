@@ -1,129 +1,185 @@
-import express from 'express';
-import fs from 'fs';
+import 'dotenv/config';
+import express, { type NextFunction, type Request, type Response } from 'express';
 import path from 'path';
-
-interface GameCommunityData {
-  bestScore: number;
-  bestPlayerId: string;
-  userBests: Record<string, number>;
-}
-
-type CommunityStore = Record<string, GameCommunityData>;
-
-export interface CommunityRecordDTO {
-  bestScore: number;
-  playerCount: number;
-  isRecordHolder: boolean;
-}
+import {
+  authenticateUser,
+  type AuthUser,
+  claimAdminPasscodeTx,
+  clearAllCommunityScoresTx,
+  getAdminStatus,
+  getCommunityRecords,
+  getPlayerScores,
+  isValidUsername,
+  MAX_SCORE,
+  PASSWORD_MAX_LEN,
+  PASSWORD_MIN_LEN,
+  registerUserTx,
+  resetUserScoresTx,
+  sanitizeUsername,
+  submitScoreTx,
+  updateUsernameTx,
+  VALID_GAME_IDS,
+  verifyAdminPasscode,
+  verifySessionToken,
+} from './server/db.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
-const DATA_DIR = path.resolve(process.cwd(), 'data');
-const STORE_PATH = path.join(DATA_DIR, 'community-scores.json');
 
-function loadStore(): CommunityStore {
-  try {
-    if (!fs.existsSync(STORE_PATH)) return {};
-    const raw = fs.readFileSync(STORE_PATH, 'utf8');
-    const parsed = JSON.parse(raw) as unknown;
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
-    return parsed as CommunityStore;
-  } catch {
-    return {};
-  }
+interface AuthenticatedRequest extends Request {
+  authUser?: AuthUser;
 }
 
-function saveStore(store: CommunityStore): void {
-  try {
-    if (!fs.existsSync(DATA_DIR)) {
-      fs.mkdirSync(DATA_DIR, { recursive: true });
-    }
-    fs.writeFileSync(STORE_PATH, JSON.stringify(store, null, 2), 'utf8');
-  } catch (err) {
-    console.error('Failed to persist community scores:', err);
-  }
+function extractAuthUser(req: Request): AuthUser | null {
+  const header = req.headers.authorization;
+  if (!header || !header.startsWith('Bearer ')) return null;
+  const token = header.slice('Bearer '.length).trim();
+  if (!token) return null;
+  return verifySessionToken(token);
 }
 
-let store: CommunityStore = loadStore();
-
-function formatRecords(playerId: string): Record<string, CommunityRecordDTO> {
-  const out: Record<string, CommunityRecordDTO> = {};
-  for (const [gameId, entry] of Object.entries(store)) {
-    const playerCount = Object.keys(entry.userBests || {}).length;
-    const playerScore = playerId ? (entry.userBests?.[playerId] ?? 0) : 0;
-    out[gameId] = {
-      bestScore: entry.bestScore || 0,
-      playerCount,
-      isRecordHolder: entry.bestScore > 0 && playerScore >= entry.bestScore,
-    };
+function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
+  const user = extractAuthUser(req);
+  if (!user) {
+    res.status(401).json({ error: 'Authentication required. Please sign in.' });
+    return;
   }
-  return out;
-}
-
-function isValidId(value: unknown, maxLen: number): value is string {
-  return (
-    typeof value === 'string' &&
-    value.length > 0 &&
-    value.length <= maxLen &&
-    /^[a-zA-Z0-9_-]+$/.test(value)
-  );
+  req.authUser = user;
+  next();
 }
 
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
 
-  app.get('/api/community-scores', (req, res) => {
-    const rawPid = req.query.playerId;
-    const playerId = isValidId(rawPid, 80) ? rawPid : '';
-    res.json({ records: formatRecords(playerId) });
+  app.post('/api/auth/register', (req, res) => {
+    const body = req.body as { username?: unknown; password?: unknown } | undefined;
+    const username = sanitizeUsername(body?.username);
+    const password = typeof body?.password === 'string' ? body.password : '';
+
+    if (!isValidUsername(username)) {
+      res.status(400).json({ error: 'Username must be 2–24 characters.' });
+      return;
+    }
+    if (password.length < PASSWORD_MIN_LEN || password.length > PASSWORD_MAX_LEN) {
+      res.status(400).json({
+        error: `Password must be ${PASSWORD_MIN_LEN}–${PASSWORD_MAX_LEN} characters.`,
+      });
+      return;
+    }
+
+    try {
+      const result = registerUserTx(username, password);
+      res.status(201).json(result);
+    } catch (err) {
+      const status = (err as { status?: number }).status || 400;
+      const message = err instanceof Error ? err.message : 'Unable to create account.';
+      res.status(status).json({ error: message });
+    }
   });
 
-  app.post('/api/community-scores', (req, res) => {
-    const body = req.body as { gameId?: unknown; playerId?: unknown; score?: unknown } | undefined;
-    const gameId = body?.gameId;
-    const playerId = body?.playerId;
-    const rawScore = Number(body?.score);
+  app.post('/api/auth/login', (req, res) => {
+    const body = req.body as { username?: unknown; password?: unknown } | undefined;
+    const username = typeof body?.username === 'string' ? body.username : '';
+    const password = typeof body?.password === 'string' ? body.password : '';
 
-    if (!isValidId(gameId, 64) || !isValidId(playerId, 80) || !Number.isFinite(rawScore) || rawScore < 0) {
+    const result = authenticateUser(username, password);
+    if (!result) {
+      res.status(401).json({ error: 'Invalid username or password.' });
+      return;
+    }
+
+    res.json(result);
+  });
+
+  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ user: req.authUser });
+  });
+
+  app.put('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {
+    const body = req.body as { username?: unknown } | undefined;
+    const username = sanitizeUsername(body?.username);
+    if (!isValidUsername(username)) {
+      res.status(400).json({ error: 'Username must be 2–24 characters.' });
+      return;
+    }
+    try {
+      const user = updateUsernameTx(req.authUser!.id, username);
+      res.json({ user, records: getCommunityRecords(user.id) });
+    } catch (err) {
+      const status = (err as { status?: number }).status || 400;
+      const message = err instanceof Error ? err.message : 'Failed to update username.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.get('/api/community-scores', (req, res) => {
+    const user = extractAuthUser(req);
+    res.json({ records: getCommunityRecords(user?.id ?? null) });
+  });
+
+  app.get('/api/me/scores', requireAuth, (req: AuthenticatedRequest, res) => {
+    res.json({ stats: getPlayerScores(req.authUser!.id) });
+  });
+
+  app.post('/api/scores', requireAuth, (req: AuthenticatedRequest, res) => {
+    const body = req.body as
+      | { gameId?: unknown; score?: unknown; incrementPlays?: unknown }
+      | undefined;
+    const gameId = body?.gameId;
+    const rawScore = Number(body?.score);
+    const incrementPlays = body?.incrementPlays !== false;
+
+    if (
+      typeof gameId !== 'string' ||
+      !VALID_GAME_IDS.has(gameId) ||
+      !Number.isFinite(rawScore) ||
+      rawScore < 0 ||
+      rawScore > MAX_SCORE
+    ) {
       res.status(400).json({ error: 'Invalid score submission payload.' });
       return;
     }
 
-    const cleanScore = Math.min(10_000_000, Math.floor(rawScore));
-    if (!store[gameId]) {
-      store[gameId] = {
-        bestScore: 0,
-        bestPlayerId: '',
-        userBests: {},
-      };
-    }
-
-    const entry = store[gameId];
-    const prevUserBest = entry.userBests[playerId] ?? 0;
-    if (cleanScore > prevUserBest) {
-      entry.userBests[playerId] = cleanScore;
-    }
-
-    // Recompute the all-time community best across all users' best scores
-    let topScore = 0;
-    let topPlayer = '';
-    for (const [pid, uScore] of Object.entries(entry.userBests)) {
-      if (uScore > topScore) {
-        topScore = uScore;
-        topPlayer = pid;
-      }
-    }
-    entry.bestScore = topScore;
-    entry.bestPlayerId = topPlayer;
-
-    saveStore(store);
-
-    const records = formatRecords(playerId);
+    const result = submitScoreTx(req.authUser!, gameId, rawScore, incrementPlays);
     res.json({
       gameId,
-      record: records[gameId],
-      records,
+      record: result.records[gameId],
+      records: result.records,
+      playerStat: result.playerStat,
     });
+  });
+
+  app.post('/api/scores/reset', requireAuth, (req: AuthenticatedRequest, res) => {
+    const records = resetUserScoresTx(req.authUser!.id);
+    res.json({ records });
+  });
+
+  app.get('/api/admin/status', (_req, res) => {
+    res.json(getAdminStatus());
+  });
+
+  app.post('/api/admin/claim', (req, res) => {
+    const body = req.body as { passcode?: unknown } | undefined;
+    const passcode = typeof body?.passcode === 'string' ? body.passcode : '';
+    try {
+      claimAdminPasscodeTx(passcode);
+      res.status(201).json({ claimed: true });
+    } catch (err) {
+      const status = (err as { status?: number }).status || 400;
+      const message = err instanceof Error ? err.message : 'Failed to claim admin passcode.';
+      res.status(status).json({ error: message });
+    }
+  });
+
+  app.post('/api/admin/clear-community', (req, res) => {
+    const body = req.body as { passcode?: unknown } | undefined;
+    const passcode = typeof body?.passcode === 'string' ? body.passcode : '';
+    if (!verifyAdminPasscode(passcode)) {
+      res.status(403).json({ error: 'Invalid admin passcode.' });
+      return;
+    }
+    clearAllCommunityScoresTx();
+    res.json({ cleared: true, records: {} });
   });
 
   if (process.env.NODE_ENV !== 'production') {

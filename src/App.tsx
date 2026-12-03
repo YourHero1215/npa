@@ -1,16 +1,16 @@
 import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { User } from 'firebase/auth';
 import {
   AlertTriangle,
   Check,
-  Copy,
   Crown,
-  ExternalLink,
+  Lock,
   LogIn,
   LogOut,
   Music,
   Pencil,
+  ShieldAlert,
   Shuffle,
+  UserPlus,
   Volume2,
   VolumeX,
   X,
@@ -24,25 +24,23 @@ import {
   saveProgress,
 } from './data/games';
 import {
-  checkGoogleRedirectResult,
-  clearAllCommunityScoresInFirebase,
-  FIREBASE_AUTH_SETTINGS_URL,
-  FIREBASE_PROJECT_ID,
-  resetUserScoresInFirebase,
+  ArcadeUser,
+  claimAdminPasscode,
+  clearAllCommunityScoresInDb,
+  fetchAdminStatus,
+  fetchCommunityScores,
+  fetchUserScores,
+  loginAccount,
+  PASSWORD_MAX_LEN,
+  PASSWORD_MIN_LEN,
+  registerAccount,
+  resetUserScoresInDb,
   sanitizeCustomUsername,
-  sanitizeHolderName,
-  saveUsernameToFirebase,
-  signInWithGoogle,
-  signInWithGoogleRedirect,
-  signOutUser,
-  submitScoreToFirebase,
-  subscribeAuth,
-  subscribeToCommunityScores,
-  subscribeToUserProfile,
-  subscribeToUserScores,
+  submitScoreToDb,
+  updateUsernameInDb,
   USERNAME_MAX_LEN,
   USERNAME_MIN_LEN,
-} from './firebase';
+} from './api';
 import {
   ArcadeProgress,
   CommunityScoresMap,
@@ -86,73 +84,30 @@ function shuffleGames<T>(items: readonly T[]): T[] {
   return copy;
 }
 
-interface AuthErrorState {
-  code: string;
-  title: string;
-  message: string;
-  hostname?: string;
-  canTryRedirect?: boolean;
-}
-
-function buildAuthErrorState(err: unknown): AuthErrorState {
-  const code = (err as { code?: string })?.code || '';
-  const rawMessage = err instanceof Error ? err.message : String(err || '');
-  const hostname = typeof window !== 'undefined' ? window.location.hostname : '';
-  const isTopLevelWindow =
-    typeof window !== 'undefined' ? window.self === window.top : false;
-
-  if (code === 'auth/unauthorized-domain') {
-    return {
-      code,
-      title: 'Authorize This Domain in Firebase',
-      message: `Google Sign-In is blocked because "${hostname}" has not been added to Firebase Authentication’s Authorized Domains yet.`,
-      hostname,
-    };
-  }
-
-  if (code === 'auth/popup-blocked') {
-    return {
-      code,
-      title: 'Sign-In Popup Blocked',
-      message:
-        'Your browser blocked the Google sign-in window. Allow popups for this site or use redirect sign-in below.',
-      canTryRedirect: isTopLevelWindow,
-    };
-  }
-
-  if (code === 'auth/operation-not-allowed') {
-    return {
-      code,
-      title: 'Google Sign-In Disabled',
-      message:
-        'Enable the Google sign-in provider in Firebase Console under Authentication → Sign-in method.',
-    };
-  }
-
-  if (code === 'auth/network-request-failed') {
-    return {
-      code,
-      title: 'Network Error During Sign-In',
-      message:
-        'Unable to reach Google Sign-In. Check your connection or disable strict tracking/ad blockers for this site and try again.',
-    };
-  }
-
-  return {
-    code: code || 'auth/unknown',
-    title: 'Google Sign-In Failed',
-    message: rawMessage || 'Could not complete Google Sign-In. Please try again.',
-  };
-}
-
 export default function App() {
-  const [user, setUser] = useState<User | null>(null);
-  const [authReady, setAuthReady] = useState(false);
+  const [user, setUser] = useState<ArcadeUser | null>(null);
+  const [authToken, setAuthToken] = useState<string | null>(null);
   const [authBusy, setAuthBusy] = useState(false);
+  const [authModalOpen, setAuthModalOpen] = useState(false);
+  const [authMode, setAuthMode] = useState<'login' | 'register'>('login');
+  const [authUsername, setAuthUsername] = useState('');
+  const [authPassword, setAuthPassword] = useState('');
+  const [authFormError, setAuthFormError] = useState<string | null>(null);
+
+  const [adminModalOpen, setAdminModalOpen] = useState(false);
+  const [adminStatus, setAdminStatus] = useState<{
+    configuredViaEnv: boolean;
+    claimed: boolean;
+  } | null>(null);
+  const [adminPasscode, setAdminPasscode] = useState('');
+  const [adminBusy, setAdminBusy] = useState(false);
+  const [adminError, setAdminError] = useState<string | null>(null);
+
   const [customUsername, setCustomUsername] = useState<string>(() => loadSavedUsername());
   const [editingUsername, setEditingUsername] = useState(false);
   const [usernameDraft, setUsernameDraft] = useState('');
   const [savingUsername, setSavingUsername] = useState(false);
+
   const [progress, setProgress] = useState<ArcadeProgress>(() => loadProgress());
   const [communityScores, setCommunityScores] = useState<CommunityScoresMap>(() =>
     loadCachedCommunityScores(),
@@ -161,43 +116,120 @@ export default function App() {
   const [activeGameId, setActiveGameId] = useState<GameId | null>(null);
   const [muted, setMuted] = useState(() => sound.isMuted());
   const [heroImgFailed, setHeroImgFailed] = useState(false);
-  const [resetBanner, setResetBanner] = useState<string | null>(null);
-  const [authError, setAuthError] = useState<AuthErrorState | null>(null);
-  const [copiedDomain, setCopiedDomain] = useState(false);
+  const [bannerMessage, setBannerMessage] = useState<string | null>(null);
+
   const syncedUsersRef = useRef<Set<string>>(new Set());
   const resettingScoresRef = useRef(false);
-  const resetBannerTimerRef = useRef<number | undefined>(undefined);
+  const bannerTimerRef = useRef<number | undefined>(undefined);
   const progressRef = useRef(progress);
   progressRef.current = progress;
-  const communityScoresRef = useRef(communityScores);
-  communityScoresRef.current = communityScores;
+  const authTokenRef = useRef(authToken);
+  authTokenRef.current = authToken;
+
+  const showBanner = useCallback((message: string) => {
+    if (bannerTimerRef.current) {
+      window.clearTimeout(bannerTimerRef.current);
+    }
+    setBannerMessage(message);
+    bannerTimerRef.current = window.setTimeout(() => {
+      setBannerMessage(null);
+    }, 4500);
+  }, []);
 
   const effectiveUsername = useMemo(() => {
+    if (user?.username) return user.username;
     if (customUsername.length >= USERNAME_MIN_LEN) return customUsername;
-    if (user) return sanitizeHolderName(user);
     return '';
   }, [customUsername, user]);
-
-  const effectiveUsernameRef = useRef(effectiveUsername);
-  effectiveUsernameRef.current = effectiveUsername;
 
   useEffect(() => {
     sound.startBgm();
   }, []);
 
+  const refreshCommunityScores = useCallback(async (tokenOverride?: string | null) => {
+    try {
+      const tokenToUse = tokenOverride !== undefined ? tokenOverride : authTokenRef.current;
+      const records = await fetchCommunityScores(tokenToUse);
+      if (resettingScoresRef.current) return;
+      saveCachedCommunityScores(records);
+      setCommunityScores(records);
+    } catch (err) {
+      console.error('Failed to load community scores:', err);
+    }
+  }, []);
+
+  useEffect(() => {
+    void refreshCommunityScores(authToken);
+    const intervalId = window.setInterval(() => {
+      void refreshCommunityScores(authToken);
+    }, 15000);
+    return () => window.clearInterval(intervalId);
+  }, [authToken, refreshCommunityScores]);
+
+  useEffect(() => {
+    if (!user || !authToken) return;
+    let cancelled = false;
+
+    void fetchUserScores(authToken)
+      .then((cloudStats) => {
+        if (cancelled || resettingScoresRef.current) return;
+
+        setProgress((prev) => {
+          const merged = { ...prev.stats };
+          for (const g of GAMES) {
+            const c = cloudStats[g.id];
+            if (c) {
+              const local = merged[g.id];
+              merged[g.id] = {
+                bestScore: Math.max(local.bestScore, c.bestScore),
+                plays: Math.max(local.plays, c.plays),
+                totalScore: Math.max(local.totalScore, c.totalScore),
+                lastPlayedAt: c.lastPlayedAt || local.lastPlayedAt,
+              };
+            }
+          }
+          const next: ArcadeProgress = { stats: merged };
+          saveProgress(next);
+          return next;
+        });
+
+        if (!syncedUsersRef.current.has(user.id)) {
+          syncedUsersRef.current.add(user.id);
+          const localStats = progressRef.current.stats;
+          const uploads: Promise<void>[] = [];
+          for (const g of GAMES) {
+            const localBest = localStats[g.id]?.bestScore ?? 0;
+            const cloudBest = cloudStats[g.id]?.bestScore ?? 0;
+            if (localBest > cloudBest && localBest > 0) {
+              uploads.push(
+                submitScoreToDb(authToken, g.id, localBest, false)
+                  .then((res) => {
+                    saveCachedCommunityScores(res.records);
+                    setCommunityScores(res.records);
+                  })
+                  .catch((err) => {
+                    console.error('Failed to sync local score:', g.id, err);
+                  }),
+              );
+            }
+          }
+          if (uploads.length > 0) {
+            void Promise.all(uploads);
+          }
+        }
+      })
+      .catch((err) => {
+        console.error('Failed to load user scores:', err);
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [user, authToken]);
+
   useEffect(() => {
     const prefix = ['up', 'up', 'down', 'down', 'left', 'right', 'left', 'right', 'b'];
     let inputBuffer: string[] = [];
-
-    const showBanner = (message: string) => {
-      if (resetBannerTimerRef.current) {
-        window.clearTimeout(resetBannerTimerRef.current);
-      }
-      setResetBanner(message);
-      resetBannerTimerRef.current = window.setTimeout(() => {
-        setResetBanner(null);
-      }, 4500);
-    };
 
     const advancePrefixBuffer = (possibleKeys: string[]) => {
       for (const k of possibleKeys) {
@@ -247,32 +279,36 @@ export default function App() {
           setProgress(nextProg);
           saveProgress(nextProg);
 
-          setCommunityScores((prev) => {
-            const next: CommunityScoresMap = { ...prev };
-            for (const g of GAMES) {
-              const cur = next[g.id];
-              if (cur && (cur.isRecordHolder || cur.holderName === 'Anonymous Elf')) {
-                next[g.id] = {
-                  bestScore: 0,
-                  playerCount: Math.max(0, cur.playerCount - 1),
-                  isRecordHolder: false,
-                  holderName: undefined,
-                };
-              }
-            }
-            saveCachedCommunityScores(next);
-            return next;
-          });
-
-          if (user && user.emailVerified) {
+          if (authTokenRef.current) {
             resettingScoresRef.current = true;
-            void resetUserScoresInFirebase(user)
+            void resetUserScoresInDb(authTokenRef.current)
+              .then((records) => {
+                saveCachedCommunityScores(records);
+                setCommunityScores(records);
+              })
               .catch((err) => {
-                console.error('Failed to reset scores in Firebase:', err);
+                console.error('Failed to reset scores in SQLite:', err);
               })
               .finally(() => {
                 resettingScoresRef.current = false;
               });
+          } else {
+            setCommunityScores((prev) => {
+              const next: CommunityScoresMap = { ...prev };
+              for (const g of GAMES) {
+                const cur = next[g.id];
+                if (cur && cur.isRecordHolder) {
+                  next[g.id] = {
+                    bestScore: 0,
+                    playerCount: Math.max(0, cur.playerCount - 1),
+                    isRecordHolder: false,
+                    holderName: undefined,
+                  };
+                }
+              }
+              saveCachedCommunityScores(next);
+              return next;
+            });
           }
 
           showBanner('All your personal best scores and held community records have been cleared.');
@@ -282,42 +318,12 @@ export default function App() {
         if (possibleKeys.includes('d')) {
           inputBuffer = [];
           sound.playFanfare();
-
-          if (!user || !user.emailVerified) {
-            showBanner('Sign in with your Google admin account, then enter the code to clear every community record.');
-            return;
-          }
-
-          const previousRecords = communityScoresRef.current;
-          setCommunityScores((prev) => {
-            const next: CommunityScoresMap = {};
-            const allIds = new Set<string>([...GAMES.map((g) => g.id), ...Object.keys(prev)]);
-            for (const id of allIds) {
-              next[id] = {
-                bestScore: 0,
-                playerCount: 0,
-                isRecordHolder: false,
-                holderName: undefined,
-              };
-            }
-            saveCachedCommunityScores(next);
-            return next;
-          });
-
-          resettingScoresRef.current = true;
-          void clearAllCommunityScoresInFirebase(user)
-            .then(() => {
-              showBanner('Every single community high score has been cleared.');
-            })
-            .catch((err) => {
-              console.error('Failed to clear all community scores in Firebase:', err);
-              setCommunityScores(previousRecords);
-              saveCachedCommunityScores(previousRecords);
-              showBanner('Only the arcade admin account can clear every community record.');
-            })
-            .finally(() => {
-              resettingScoresRef.current = false;
-            });
+          setAdminPasscode('');
+          setAdminError(null);
+          setAdminModalOpen(true);
+          void fetchAdminStatus()
+            .then((status) => setAdminStatus(status))
+            .catch(() => setAdminStatus({ configuredViaEnv: false, claimed: false }));
           return;
         }
       }
@@ -328,116 +334,11 @@ export default function App() {
     window.addEventListener('keydown', handleKeyDown, true);
     return () => {
       window.removeEventListener('keydown', handleKeyDown, true);
-      if (resetBannerTimerRef.current) {
-        window.clearTimeout(resetBannerTimerRef.current);
+      if (bannerTimerRef.current) {
+        window.clearTimeout(bannerTimerRef.current);
       }
     };
-  }, [user]);
-
-  useEffect(() => {
-    const unsub = subscribeAuth((nextUser) => {
-      setUser(nextUser);
-      setAuthReady(true);
-      if (nextUser) {
-        setAuthError(null);
-      }
-    });
-    void checkGoogleRedirectResult().catch((err) => {
-      console.error('Google redirect sign-in error:', err);
-      setAuthError(buildAuthErrorState(err));
-    });
-    return unsub;
-  }, []);
-
-  useEffect(() => {
-    if (!authReady) return;
-    const unsub = subscribeToCommunityScores(
-      user?.uid ?? null,
-      (records) => {
-        if (resettingScoresRef.current) return;
-        saveCachedCommunityScores(records);
-        setCommunityScores(records);
-      },
-      (err) => {
-        console.error('Community scores listener error:', err);
-      },
-    );
-    return unsub;
-  }, [authReady, user?.uid]);
-
-  useEffect(() => {
-    if (!authReady || !user || !user.emailVerified) return;
-    const unsub = subscribeToUserProfile(
-      user.uid,
-      (cloudName) => {
-        if (cloudName) {
-          setCustomUsername(cloudName);
-          saveLocalUsername(cloudName);
-        } else {
-          const localSaved = loadSavedUsername();
-          if (localSaved.length >= USERNAME_MIN_LEN) {
-            void saveUsernameToFirebase(user, localSaved, []).catch((err) => {
-              console.error('Failed to sync local username:', err);
-            });
-          }
-        }
-      },
-      (err) => {
-        console.error('User profile listener error:', err);
-      },
-    );
-    return unsub;
-  }, [authReady, user]);
-
-  useEffect(() => {
-    if (!authReady || !user) return;
-    const unsub = subscribeToUserScores(
-      user.uid,
-      (cloudStats) => {
-        if (resettingScoresRef.current) return;
-        setProgress((prev) => {
-          const merged = { ...prev.stats };
-          for (const g of GAMES) {
-            const c = cloudStats[g.id];
-            if (c) {
-              const local = merged[g.id];
-              merged[g.id] = {
-                bestScore: Math.max(local.bestScore, c.bestScore),
-                plays: Math.max(local.plays, c.plays),
-                totalScore: Math.max(local.totalScore, c.totalScore),
-                lastPlayedAt: c.lastPlayedAt || local.lastPlayedAt,
-              };
-            }
-          }
-          const next: ArcadeProgress = { stats: merged };
-          saveProgress(next);
-          return next;
-        });
-
-        // One-time upload per session for any local best scores higher than cloud
-        if (!syncedUsersRef.current.has(user.uid) && user.emailVerified) {
-          syncedUsersRef.current.add(user.uid);
-          const localStats = progressRef.current.stats;
-          for (const g of GAMES) {
-            const localBest = localStats[g.id]?.bestScore ?? 0;
-            const cloudBest = cloudStats[g.id]?.bestScore ?? 0;
-            if (localBest > cloudBest && localBest > 0) {
-              void submitScoreToFirebase(g.id, user, localBest, {
-                incrementPlays: false,
-                username: effectiveUsernameRef.current,
-              }).catch((err) => {
-                console.error('Failed to sync local score:', g.id, err);
-              });
-            }
-          }
-        }
-      },
-      (err) => {
-        console.error('User scores listener error:', err);
-      },
-    );
-    return unsub;
-  }, [authReady, user]);
+  }, [showBanner]);
 
   const summaryMetrics = useMemo(() => {
     let totalPlays = 0;
@@ -482,8 +383,7 @@ export default function App() {
         return next;
       });
 
-      if (user && user.emailVerified) {
-        const holderName = sanitizeHolderName(user, effectiveUsernameRef.current);
+      if (user && authToken) {
         setCommunityScores((prev) => {
           const cur = prev[gameId];
           const prevBest = cur?.bestScore ?? 0;
@@ -494,21 +394,40 @@ export default function App() {
               bestScore: Math.max(prevBest, score),
               playerCount: Math.max(1, cur?.playerCount ?? 0),
               isRecordHolder: beats ? true : (cur?.isRecordHolder ?? false),
-              holderName: beats ? holderName : cur?.holderName,
+              holderName: beats ? user.username : cur?.holderName,
             },
           };
           saveCachedCommunityScores(optimistic);
           return optimistic;
         });
 
-        void submitScoreToFirebase(gameId, user, score, {
-          username: effectiveUsernameRef.current,
-        }).catch((err) => {
-          console.error('Failed to submit score to Firebase:', err);
-        });
+        void submitScoreToDb(authToken, gameId, score, true)
+          .then((res) => {
+            saveCachedCommunityScores(res.records);
+            setCommunityScores(res.records);
+          })
+          .catch((err) => {
+            console.error('Failed to submit score to database:', err);
+          });
       }
     },
-    [user],
+    [user, authToken],
+  );
+
+  const handleSubmitPendingScore = useCallback(
+    (gameId: GameId, score: number) => {
+      if (!authToken || score <= 0) return;
+      void submitScoreToDb(authToken, gameId, score, true)
+        .then((res) => {
+          saveCachedCommunityScores(res.records);
+          setCommunityScores(res.records);
+          showBanner('Score saved to the North Pole SQLite leaderboard!');
+        })
+        .catch((err) => {
+          console.error('Failed to submit score after sign in:', err);
+        });
+    },
+    [authToken, showBanner],
   );
 
   const handleSaveUsername = useCallback(
@@ -518,97 +437,118 @@ export default function App() {
       if (clean.length < USERNAME_MIN_LEN) return;
 
       sound.playTick();
-      setCustomUsername(clean);
-      saveLocalUsername(clean);
-      setEditingUsername(false);
 
-      if (user && user.emailVerified) {
+      if (user && authToken) {
         setSavingUsername(true);
-        const heldGameIds = GAMES.filter((g) => communityScoresRef.current[g.id]?.isRecordHolder).map(
-          (g) => g.id,
-        );
-
-        if (heldGameIds.length > 0) {
-          setCommunityScores((prev) => {
-            const next: CommunityScoresMap = { ...prev };
-            for (const id of heldGameIds) {
-              if (next[id]) {
-                next[id] = { ...next[id], holderName: clean };
-              }
-            }
-            saveCachedCommunityScores(next);
-            return next;
-          });
-        }
-
         try {
-          await saveUsernameToFirebase(user, clean, heldGameIds);
+          const res = await updateUsernameInDb(authToken, clean);
+          setUser(res.user);
+          setCustomUsername(res.user.username);
+          saveLocalUsername(res.user.username);
+          saveCachedCommunityScores(res.records);
+          setCommunityScores(res.records);
+          setEditingUsername(false);
         } catch (err) {
-          console.error('Failed to save username to Firebase:', err);
+          const msg = err instanceof Error ? err.message : 'Unable to update username.';
+          showBanner(msg);
         } finally {
           setSavingUsername(false);
         }
+      } else {
+        setCustomUsername(clean);
+        saveLocalUsername(clean);
+        setEditingUsername(false);
       }
     },
-    [user, usernameDraft],
+    [user, authToken, usernameDraft, showBanner],
   );
 
-  const handleSignIn = useCallback(async (): Promise<User | null> => {
-    setAuthError(null);
-    setCopiedDomain(false);
-    setAuthBusy(true);
-    try {
-      const signInPromise = signInWithGoogle();
+  const openAuthModal = useCallback(
+    (mode: 'login' | 'register' = 'login') => {
+      sound.playTick();
+      setAuthMode(mode);
+      setAuthFormError(null);
+      setAuthPassword('');
+      if (!authUsername && customUsername) {
+        setAuthUsername(customUsername);
+      }
+      setAuthModalOpen(true);
+    },
+    [authUsername, customUsername],
+  );
+
+  const handleAuthSubmit = useCallback(
+    async (e: FormEvent) => {
+      e.preventDefault();
+      setAuthFormError(null);
+      const cleanName = sanitizeCustomUsername(authUsername);
+      if (cleanName.length < USERNAME_MIN_LEN) {
+        setAuthFormError(`Username must be at least ${USERNAME_MIN_LEN} characters.`);
+        return;
+      }
+      if (authPassword.length < PASSWORD_MIN_LEN) {
+        setAuthFormError(`Password must be at least ${PASSWORD_MIN_LEN} characters.`);
+        return;
+      }
+
+      setAuthBusy(true);
       try {
         sound.playTick();
-      } catch {
-        // Ignore audio errors during sign-in click
+        const result =
+          authMode === 'register'
+            ? await registerAccount(cleanName, authPassword)
+            : await loginAccount(cleanName, authPassword);
+        setUser(result.user);
+        setAuthToken(result.token);
+        setCustomUsername(result.user.username);
+        saveLocalUsername(result.user.username);
+        setAuthPassword('');
+        setAuthModalOpen(false);
+      } catch (err) {
+        setAuthFormError(err instanceof Error ? err.message : 'Authentication failed.');
+      } finally {
+        setAuthBusy(false);
       }
-      const signedUser = await signInPromise;
-      return signedUser;
-    } catch (err) {
-      console.error('Google Sign-In error:', err);
-      setAuthError(buildAuthErrorState(err));
-      return null;
-    } finally {
-      setAuthBusy(false);
-    }
+    },
+    [authMode, authUsername, authPassword],
+  );
+
+  const handleSignOut = useCallback(() => {
+    sound.playTick();
+    setUser(null);
+    setAuthToken(null);
+    setEditingUsername(false);
   }, []);
 
-  const handleSignInRedirect = useCallback(async () => {
-    setAuthError(null);
-    setAuthBusy(true);
-    try {
-      await signInWithGoogleRedirect();
-    } catch (err) {
-      console.error('Google Redirect Sign-In error:', err);
-      setAuthError(buildAuthErrorState(err));
-      setAuthBusy(false);
-    }
-  }, []);
+  const handleAdminSubmit = useCallback(
+    async (e: FormEvent) => {
+      e.preventDefault();
+      setAdminError(null);
+      if (adminPasscode.length < PASSWORD_MIN_LEN) {
+        setAdminError(`Passcode must be at least ${PASSWORD_MIN_LEN} characters.`);
+        return;
+      }
 
-  const handleCopyDomain = useCallback(async (domain: string) => {
-    try {
-      await navigator.clipboard.writeText(domain);
-      setCopiedDomain(true);
-      window.setTimeout(() => setCopiedDomain(false), 2200);
-    } catch {
-      setCopiedDomain(false);
-    }
-  }, []);
-
-  const handleSignOut = useCallback(async () => {
-    setAuthBusy(true);
-    try {
-      sound.playTick();
-      await signOutUser();
-      setCustomUsername('');
-      saveLocalUsername('');
-      setEditingUsername(false);
-    } finally {
-      setAuthBusy(false);
-    }
-  }, []);
+      setAdminBusy(true);
+      try {
+        if (adminStatus && !adminStatus.configuredViaEnv && !adminStatus.claimed) {
+          await claimAdminPasscode(adminPasscode);
+          setAdminStatus({ configuredViaEnv: false, claimed: true });
+        }
+        const clearedRecords = await clearAllCommunityScoresInDb(adminPasscode);
+        saveCachedCommunityScores(clearedRecords);
+        setCommunityScores(clearedRecords);
+        setAdminModalOpen(false);
+        setAdminPasscode('');
+        showBanner('Every single community high score has been cleared.');
+      } catch (err) {
+        setAdminError(err instanceof Error ? err.message : 'Unable to clear community scores.');
+      } finally {
+        setAdminBusy(false);
+      }
+    },
+    [adminPasscode, adminStatus, showBanner],
+  );
 
   const handleLaunchGame = (id: GameId) => {
     sound.playTick();
@@ -628,17 +568,164 @@ export default function App() {
 
   const handleExitStage = () => {
     setActiveGameId(null);
+    void refreshCommunityScores();
   };
 
   const handleToggleMute = () => {
     setMuted(sound.toggleMute());
   };
 
-  const authErrorModal = authError && (
+  const authModal = authModalOpen && (
     <div
       role="dialog"
       aria-modal="true"
-      aria-labelledby="auth-error-title"
+      aria-labelledby="auth-modal-title"
+      className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1E38]/60 backdrop-blur-xs p-4"
+    >
+      <div className="w-full max-w-md santa-card rounded-3xl overflow-hidden shadow-2xl bg-white">
+        <div className="h-2 w-full candy-stripe" />
+        <div className="p-6">
+          <div className="flex items-start justify-between gap-3 mb-4">
+            <div className="inline-flex items-center gap-2 text-[#0B7AD1]">
+              {authMode === 'register' ? (
+                <UserPlus className="w-5 h-5 shrink-0" />
+              ) : (
+                <LogIn className="w-5 h-5 shrink-0" />
+              )}
+              <h2 id="auth-modal-title" className="font-display text-xl font-bold text-[#15294B]">
+                {authMode === 'register' ? 'Create Arcade Account' : 'Sign In to North Pole'}
+              </h2>
+            </div>
+            <button
+              type="button"
+              onClick={() => setAuthModalOpen(false)}
+              aria-label="Close sign-in dialog"
+              className="p-1.5 rounded-lg text-[#476085] hover:text-[#15294B] hover:bg-[#EAF5FC] transition-colors cursor-pointer"
+            >
+              <X className="w-4 h-4" />
+            </button>
+          </div>
+
+          <div className="grid grid-cols-2 gap-1.5 p-1 rounded-xl bg-[#EAF5FC] border border-[#CFE6F5] mb-5">
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('login');
+                setAuthFormError(null);
+              }}
+              className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                authMode === 'login'
+                  ? 'bg-white text-[#15294B] shadow-xs'
+                  : 'text-[#476085] hover:text-[#15294B]'
+              }`}
+            >
+              Sign In
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                setAuthMode('register');
+                setAuthFormError(null);
+              }}
+              className={`py-2 rounded-lg text-xs font-bold transition-all cursor-pointer ${
+                authMode === 'register'
+                  ? 'bg-white text-[#15294B] shadow-xs'
+                  : 'text-[#476085] hover:text-[#15294B]'
+              }`}
+            >
+              Create Account
+            </button>
+          </div>
+
+          <form onSubmit={(e) => void handleAuthSubmit(e)} className="space-y-4">
+            <div>
+              <label
+                htmlFor="arcade-auth-username"
+                className="block text-xs font-bold text-[#15294B] mb-1.5"
+              >
+                Username
+              </label>
+              <input
+                id="arcade-auth-username"
+                type="text"
+                value={authUsername}
+                onChange={(e) => setAuthUsername(e.target.value)}
+                minLength={USERNAME_MIN_LEN}
+                maxLength={USERNAME_MAX_LEN}
+                required
+                autoFocus
+                placeholder="e.g. Dasher99"
+                className="w-full h-11 px-3.5 rounded-xl border-2 border-[#CFE6F5] bg-white text-sm font-semibold text-[#15294B] focus:border-[#0B7AD1] focus:outline-none"
+              />
+            </div>
+
+            <div>
+              <label
+                htmlFor="arcade-auth-password"
+                className="block text-xs font-bold text-[#15294B] mb-1.5"
+              >
+                Password
+              </label>
+              <input
+                id="arcade-auth-password"
+                type="password"
+                value={authPassword}
+                onChange={(e) => setAuthPassword(e.target.value)}
+                minLength={PASSWORD_MIN_LEN}
+                maxLength={PASSWORD_MAX_LEN}
+                required
+                placeholder="At least 6 characters"
+                className="w-full h-11 px-3.5 rounded-xl border-2 border-[#CFE6F5] bg-white text-sm font-semibold text-[#15294B] focus:border-[#0B7AD1] focus:outline-none"
+              />
+            </div>
+
+            {authFormError && (
+              <div className="flex items-start gap-2 rounded-xl bg-[#D92B2B]/10 border border-[#D92B2B]/30 px-3 py-2.5 text-xs font-semibold text-[#D92B2B]">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{authFormError}</span>
+              </div>
+            )}
+
+            <p className="text-xs text-[#476085] leading-relaxed">
+              Your scores and custom leaderboard name are saved directly in the North Pole SQLite
+              database.
+            </p>
+
+            <div className="flex items-center justify-end gap-2 pt-1">
+              <button
+                type="button"
+                onClick={() => setAuthModalOpen(false)}
+                className="h-10 px-4 rounded-xl border border-[#CFE6F5] text-[#15294B] text-xs font-semibold hover:bg-[#EAF5FC] transition-colors cursor-pointer"
+              >
+                Cancel
+              </button>
+              <button
+                type="submit"
+                disabled={authBusy}
+                className="h-10 px-5 rounded-xl bg-[#128047] text-white text-xs font-bold hover:brightness-110 disabled:opacity-50 transition-all cursor-pointer"
+              >
+                {authBusy
+                  ? 'Please wait...'
+                  : authMode === 'register'
+                    ? 'Create Account'
+                    : 'Sign In'}
+              </button>
+            </div>
+          </form>
+        </div>
+      </div>
+    </div>
+  );
+
+  const isFirstRunAdminClaim = Boolean(
+    adminStatus && !adminStatus.configuredViaEnv && !adminStatus.claimed,
+  );
+
+  const adminModal = adminModalOpen && (
+    <div
+      role="dialog"
+      aria-modal="true"
+      aria-labelledby="admin-modal-title"
       className="fixed inset-0 z-50 flex items-center justify-center bg-[#0B1E38]/60 backdrop-blur-xs p-4"
     >
       <div className="w-full max-w-md santa-card rounded-3xl overflow-hidden shadow-2xl bg-white">
@@ -646,101 +733,82 @@ export default function App() {
         <div className="p-6">
           <div className="flex items-start justify-between gap-3 mb-3">
             <div className="inline-flex items-center gap-2 text-[#D92B2B]">
-              <AlertTriangle className="w-5 h-5 shrink-0" />
-              <h2 id="auth-error-title" className="font-display text-lg font-bold text-[#15294B]">
-                {authError.title}
+              <ShieldAlert className="w-5 h-5 shrink-0" />
+              <h2 id="admin-modal-title" className="font-display text-lg font-bold text-[#15294B]">
+                {isFirstRunAdminClaim
+                  ? 'Set Admin Passcode'
+                  : 'Clear All Community Records'}
               </h2>
             </div>
             <button
               type="button"
-              onClick={() => setAuthError(null)}
-              aria-label="Close sign-in notice"
+              onClick={() => setAdminModalOpen(false)}
+              aria-label="Close admin dialog"
               className="p-1.5 rounded-lg text-[#476085] hover:text-[#15294B] hover:bg-[#EAF5FC] transition-colors cursor-pointer"
             >
               <X className="w-4 h-4" />
             </button>
           </div>
 
-          <p className="text-sm text-[#476085] leading-relaxed mb-4">{authError.message}</p>
-          {authError.code && authError.code !== 'auth/unauthorized-domain' && (
-            <p className="text-[11px] font-mono-num text-[#476085]/80 mb-4">
-              Error code: {authError.code}
-            </p>
-          )}
+          <p className="text-sm text-[#476085] leading-relaxed mb-4">
+            {isFirstRunAdminClaim
+              ? 'No admin passcode is set yet. Choose an admin passcode (at least 6 characters) to lock admin controls and clear all community records.'
+              : 'Enter the server admin passcode to wipe all community high scores from the SQLite database.'}
+          </p>
 
-          {authError.code === 'auth/unauthorized-domain' && authError.hostname && (
-            <div className="mb-5 rounded-2xl border border-[#CFE6F5] bg-[#EAF5FC] p-3.5 text-xs text-[#15294B] space-y-2.5">
-              <div className="flex items-center justify-between gap-2">
-                <code className="font-mono-num font-bold text-[#0B7AD1] truncate">
-                  {authError.hostname}
-                </code>
-                <button
-                  type="button"
-                  onClick={() => void handleCopyDomain(authError.hostname!)}
-                  className="inline-flex items-center gap-1 px-2.5 py-1 rounded-lg bg-white border border-[#CFE6F5] font-bold text-[#15294B] hover:border-[#0B7AD1] cursor-pointer shrink-0"
-                >
-                  {copiedDomain ? (
-                    <>
-                      <Check className="w-3.5 h-3.5 text-[#128047]" />
-                      <span>Copied</span>
-                    </>
-                  ) : (
-                    <>
-                      <Copy className="w-3.5 h-3.5 text-[#0B7AD1]" />
-                      <span>Copy</span>
-                    </>
-                  )}
-                </button>
+          <form onSubmit={(e) => void handleAdminSubmit(e)} className="space-y-4">
+            <div>
+              <label
+                htmlFor="admin-passcode-input"
+                className="block text-xs font-bold text-[#15294B] mb-1.5"
+              >
+                Admin Passcode
+              </label>
+              <div className="relative">
+                <Lock className="w-4 h-4 text-[#476085] absolute left-3.5 top-1/2 -translate-y-1/2" />
+                <input
+                  id="admin-passcode-input"
+                  type="password"
+                  value={adminPasscode}
+                  onChange={(e) => setAdminPasscode(e.target.value)}
+                  minLength={PASSWORD_MIN_LEN}
+                  maxLength={PASSWORD_MAX_LEN}
+                  required
+                  autoFocus
+                  placeholder="Enter admin passcode..."
+                  className="w-full h-11 pl-10 pr-3.5 rounded-xl border-2 border-[#CFE6F5] bg-white text-sm font-semibold text-[#15294B] focus:border-[#0B7AD1] focus:outline-none"
+                />
               </div>
-              <ol className="list-decimal list-inside space-y-1 text-[#476085]">
-                <li>
-                  Open{' '}
-                  <a
-                    href={FIREBASE_AUTH_SETTINGS_URL}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="inline-flex items-center gap-1 font-bold text-[#0B7AD1] underline hover:text-[#15294B]"
-                  >
-                    <span>Firebase Auth Settings ({FIREBASE_PROJECT_ID})</span>
-                    <ExternalLink className="w-3 h-3" />
-                  </a>
-                </li>
-                <li>
-                  Go to <span className="font-semibold text-[#15294B]">Authorized domains</span> and
-                  click <span className="font-semibold text-[#15294B]">Add domain</span>.
-                </li>
-                <li>Paste the hostname above, save, and retry Sign In.</li>
-              </ol>
             </div>
-          )}
 
-          <div className="flex flex-wrap items-center justify-end gap-2">
-            {authError.canTryRedirect && (
+            {adminError && (
+              <div className="flex items-start gap-2 rounded-xl bg-[#D92B2B]/10 border border-[#D92B2B]/30 px-3 py-2.5 text-xs font-semibold text-[#D92B2B]">
+                <AlertTriangle className="w-4 h-4 shrink-0 mt-0.5" />
+                <span>{adminError}</span>
+              </div>
+            )}
+
+            <div className="flex items-center justify-end gap-2">
               <button
                 type="button"
-                disabled={authBusy}
-                onClick={() => void handleSignInRedirect()}
-                className="h-10 px-4 rounded-xl bg-[#0B7AD1] text-white text-xs font-bold hover:brightness-110 transition-all cursor-pointer"
+                onClick={() => setAdminModalOpen(false)}
+                className="h-10 px-4 rounded-xl border border-[#CFE6F5] text-[#15294B] text-xs font-semibold hover:bg-[#EAF5FC] transition-colors cursor-pointer"
               >
-                Use Redirect Sign-In
+                Cancel
               </button>
-            )}
-            <button
-              type="button"
-              disabled={authBusy}
-              onClick={() => void handleSignIn()}
-              className="h-10 px-4 rounded-xl bg-[#128047] text-white text-xs font-bold hover:brightness-110 transition-all cursor-pointer"
-            >
-              Try Again
-            </button>
-            <button
-              type="button"
-              onClick={() => setAuthError(null)}
-              className="h-10 px-4 rounded-xl border border-[#CFE6F5] text-[#15294B] text-xs font-semibold hover:bg-[#EAF5FC] transition-colors cursor-pointer"
-            >
-              Dismiss
-            </button>
-          </div>
+              <button
+                type="submit"
+                disabled={adminBusy}
+                className="h-10 px-4 rounded-xl bg-[#D92B2B] text-white text-xs font-bold hover:brightness-110 disabled:opacity-50 transition-all cursor-pointer"
+              >
+                {adminBusy
+                  ? 'Clearing...'
+                  : isFirstRunAdminClaim
+                    ? 'Claim & Clear All'
+                    : 'Clear All Records'}
+              </button>
+            </div>
+          </form>
         </div>
       </div>
     </div>
@@ -749,9 +817,9 @@ export default function App() {
   if (activeGameId) {
     return (
       <>
-        {resetBanner && (
+        {bannerMessage && (
           <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,28rem)] rounded-2xl border-2 border-[#C89B4B] bg-[#15294B] px-4 py-3 text-center text-xs font-semibold text-white shadow-2xl">
-            {resetBanner}
+            {bannerMessage}
           </div>
         )}
         <GameStage
@@ -762,12 +830,14 @@ export default function App() {
           username={effectiveUsername}
           user={user}
           authBusy={authBusy}
-          onSignIn={handleSignIn}
+          onOpenSignIn={() => openAuthModal('login')}
+          onSubmitPendingScore={handleSubmitPendingScore}
           onRecordScore={handleRecordScore}
           onPlayRandom={handlePlayRandom}
           onExit={handleExitStage}
         />
-        {authErrorModal}
+        {authModal}
+        {adminModal}
       </>
     );
   }
@@ -868,30 +938,29 @@ export default function App() {
               </button>
             )}
 
-            {authReady &&
-              (user ? (
-                <button
-                  type="button"
-                  onClick={() => void handleSignOut()}
-                  disabled={authBusy}
-                  title={`Signed in as ${effectiveUsername || sanitizeHolderName(user)} (Click to sign out)`}
-                  aria-label="Sign out"
-                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border border-[#CFE6F5] bg-white text-[#15294B] text-xs font-bold hover:bg-[#EAF5FC] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <LogOut className="w-3.5 h-3.5 text-[#476085]" />
-                  <span className="hidden sm:inline">Sign Out</span>
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  onClick={() => void handleSignIn()}
-                  disabled={authBusy}
-                  className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border border-[#0B7AD1] bg-white text-[#0B7AD1] text-xs font-bold hover:bg-[#EAF5FC] transition-colors cursor-pointer whitespace-nowrap shrink-0"
-                >
-                  <LogIn className="w-3.5 h-3.5" />
-                  <span>Sign In</span>
-                </button>
-              ))}
+            {user ? (
+              <button
+                type="button"
+                onClick={handleSignOut}
+                disabled={authBusy}
+                title={`Signed in as ${user.username} (Click to sign out)`}
+                aria-label="Sign out"
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border border-[#CFE6F5] bg-white text-[#15294B] text-xs font-bold hover:bg-[#EAF5FC] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LogOut className="w-3.5 h-3.5 text-[#476085]" />
+                <span className="hidden sm:inline">Sign Out</span>
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => openAuthModal('login')}
+                disabled={authBusy}
+                className="inline-flex items-center gap-1.5 px-2.5 sm:px-3 py-2 rounded-xl border border-[#0B7AD1] bg-white text-[#0B7AD1] text-xs font-bold hover:bg-[#EAF5FC] transition-colors cursor-pointer whitespace-nowrap shrink-0"
+              >
+                <LogIn className="w-3.5 h-3.5" />
+                <span>Sign In</span>
+              </button>
+            )}
 
             <button
               type="button"
@@ -1060,7 +1129,7 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t-2 border-[#CFE6F5] bg-white mt-12">
         <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 flex flex-wrap items-center justify-between gap-4 text-xs font-medium text-[#476085]">
-          <span>North Pole Arcade · All-time community best scores synced via Firebase</span>
+          <span>North Pole Arcade · All-time community best scores synced via SQLite</span>
           <button
             type="button"
             onClick={handleToggleMute}
@@ -1071,12 +1140,13 @@ export default function App() {
           </button>
         </div>
       </footer>
-      {resetBanner && (
+      {bannerMessage && (
         <div className="fixed top-20 left-1/2 -translate-x-1/2 z-50 w-[min(92vw,28rem)] rounded-2xl border-2 border-[#C89B4B] bg-[#15294B] px-4 py-3 text-center text-xs font-semibold text-white shadow-2xl">
-          {resetBanner}
+          {bannerMessage}
         </div>
       )}
-      {authErrorModal}
+      {authModal}
+      {adminModal}
     </div>
   );
 }

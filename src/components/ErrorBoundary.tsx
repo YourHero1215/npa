@@ -27,7 +27,7 @@ export class ErrorBoundary extends React.Component<
       try {
         const parsed = JSON.parse(this.state.message) as { error?: string; operationType?: string };
         if (parsed.error) {
-          friendly = `Firebase ${parsed.operationType || 'sync'} issue: ${parsed.error}`;
+          friendly = `Database ${parsed.operationType || 'sync'} issue: ${parsed.error}`;
         }
       } catch {
         friendly = this.state.message;
