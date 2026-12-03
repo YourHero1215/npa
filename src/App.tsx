@@ -162,8 +162,22 @@ export default function App() {
     void refreshCommunityScores(authToken);
     const intervalId = window.setInterval(() => {
       void refreshCommunityScores(authToken);
-    }, 15000);
-    return () => window.clearInterval(intervalId);
+    }, 10000);
+    const handleFocus = () => {
+      void refreshCommunityScores(authToken);
+    };
+    const handleVisibility = () => {
+      if (!document.hidden) {
+        void refreshCommunityScores(authToken);
+      }
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.clearInterval(intervalId);
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
   }, [authToken, refreshCommunityScores]);
 
   useEffect(() => {
@@ -515,6 +529,12 @@ export default function App() {
 
   const handleSignOut = useCallback(() => {
     sound.playTick();
+    syncedUsersRef.current.clear();
+    const emptyProg: ArcadeProgress = { stats: createInitialStats() };
+    setProgress(emptyProg);
+    saveProgress(emptyProg);
+    setCustomUsername('');
+    saveLocalUsername('');
     setUser(null);
     setAuthToken(null);
     setEditingUsername(false);
