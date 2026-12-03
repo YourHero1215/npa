@@ -687,7 +687,7 @@ export default function App() {
             )}
 
             <p className="text-xs text-[#476085] leading-relaxed">
-              Your scores and custom leaderboard name are saved directly in the North Pole SQLite
+              Your scores and custom leaderboard name are saved directly in the North Pole
               database.
             </p>
 
@@ -1129,7 +1129,7 @@ export default function App() {
       {/* Quiet Footer */}
       <footer className="border-t-2 border-[#CFE6F5] bg-white mt-12">
         <div className="max-w-6xl mx-auto px-4 sm:px-8 py-6 flex flex-wrap items-center justify-between gap-4 text-xs font-medium text-[#476085]">
-          <span>North Pole Arcade · All-time community best scores synced via SQLite</span>
+          <span>North Pole Arcade · All-time community best scores saved to the North Pole database</span>
           <button
             type="button"
             onClick={handleToggleMute}
