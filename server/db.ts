@@ -47,9 +47,7 @@ export const MAX_SCORE = 10_000_000;
 export const MAX_PLAYS = 1_000_000;
 export const MAX_TOTAL_SCORE = 1_000_000_000;
 
-const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
-const SESSION_SECRET =
-  process.env.SESSION_SECRET?.trim() || crypto.randomBytes(32).toString('hex');
+const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
 
 const DATA_DIR = path.resolve(process.cwd(), 'data');
 if (!fs.existsSync(DATA_DIR)) {
@@ -97,6 +95,29 @@ db.exec(`
     FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
   );
 `);
+
+function loadOrCreateSessionSecret(): string {
+  const envSecret = process.env.SESSION_SECRET?.trim();
+  if (envSecret && envSecret.length > 0) {
+    return envSecret;
+  }
+  const existing = db
+    .prepare<[string], { value: string }>('SELECT value FROM app_settings WHERE key = ?')
+    .get('session_signing_key');
+  if (existing?.value) {
+    return existing.value;
+  }
+  const generated = crypto.randomBytes(32).toString('hex');
+  db.prepare(
+    'INSERT OR IGNORE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)',
+  ).run('session_signing_key', generated, new Date().toISOString());
+  const stored = db
+    .prepare<[string], { value: string }>('SELECT value FROM app_settings WHERE key = ?')
+    .get('session_signing_key');
+  return stored?.value || generated;
+}
+
+const SESSION_SECRET = loadOrCreateSessionSecret();
 
 export interface AuthUser {
   id: string;

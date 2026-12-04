@@ -6,6 +6,7 @@ import {
   type AuthUser,
   claimAdminPasscodeTx,
   clearAllCommunityScoresTx,
+  createSessionToken,
   getAdminStatus,
   getCommunityRecords,
   getPlayerScores,
@@ -24,17 +25,102 @@ import {
 } from './server/db.ts';
 
 const PORT = Number(process.env.PORT) || 3000;
+const SESSION_COOKIE_NAME = 'np_arcade_session';
+const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
 
 interface AuthenticatedRequest extends Request {
   authUser?: AuthUser;
 }
 
+function getCookieValue(req: Request, name: string): string | null {
+  const cookieHeader = req.headers.cookie;
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(eqIdx + 1).trim());
+    }
+  }
+  return null;
+}
+
+function isHttpsRequest(req: Request): boolean {
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string' && proto.split(',')[0].trim() === 'https') {
+    return true;
+  }
+  return req.secure;
+}
+
+function setSessionCookie(req: Request, res: Response, token: string): void {
+  const encoded = encodeURIComponent(token);
+  if (isHttpsRequest(req)) {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${SESSION_MAX_AGE_SEC}`,
+    );
+  } else {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${SESSION_MAX_AGE_SEC}`,
+    );
+  }
+}
+
+function clearSessionCookie(req: Request, res: Response): void {
+  if (isHttpsRequest(req)) {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=0`,
+    );
+  } else {
+    res.setHeader(
+      'Set-Cookie',
+      `${SESSION_COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`,
+    );
+  }
+}
+
+function passesCsrfCheck(req: Request): boolean {
+  if (req.headers['x-requested-with'] === 'XMLHttpRequest') {
+    return true;
+  }
+  const origin = req.headers.origin;
+  const expectedHost =
+    (typeof req.headers['x-forwarded-host'] === 'string'
+      ? req.headers['x-forwarded-host'].split(',')[0].trim()
+      : '') || req.headers.host;
+  if (typeof origin === 'string' && expectedHost) {
+    try {
+      return new URL(origin).host === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+  return false;
+}
+
 function extractAuthUser(req: Request): AuthUser | null {
   const header = req.headers.authorization;
-  if (!header || !header.startsWith('Bearer ')) return null;
-  const token = header.slice('Bearer '.length).trim();
-  if (!token) return null;
-  return verifySessionToken(token);
+  if (header && header.startsWith('Bearer ')) {
+    const token = header.slice('Bearer '.length).trim();
+    if (token) {
+      const user = verifySessionToken(token);
+      if (user) return user;
+    }
+  }
+
+  const cookieToken = getCookieValue(req, SESSION_COOKIE_NAME);
+  if (!cookieToken) return null;
+
+  const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(req.method.toUpperCase());
+  if (isMutation && !passesCsrfCheck(req)) {
+    return null;
+  }
+  return verifySessionToken(cookieToken);
 }
 
 function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunction): void {
@@ -50,6 +136,10 @@ function requireAuth(req: AuthenticatedRequest, res: Response, next: NextFunctio
 async function startServer() {
   const app = express();
   app.use(express.json({ limit: '64kb' }));
+
+  app.get('/api/health', (_req, res) => {
+    res.json({ ok: true, backend: 'sqlite' });
+  });
 
   app.post('/api/auth/register', (req, res) => {
     const body = req.body as { username?: unknown; password?: unknown } | undefined;
@@ -69,6 +159,7 @@ async function startServer() {
 
     try {
       const result = registerUserTx(username, password);
+      setSessionCookie(req, res, result.token);
       res.status(201).json(result);
     } catch (err) {
       const status = (err as { status?: number }).status || 400;
@@ -88,11 +179,27 @@ async function startServer() {
       return;
     }
 
+    setSessionCookie(req, res, result.token);
     res.json(result);
   });
 
-  app.get('/api/auth/me', requireAuth, (req: AuthenticatedRequest, res) => {
-    res.json({ user: req.authUser });
+  app.post('/api/auth/logout', (req, res) => {
+    if (!passesCsrfCheck(req)) {
+      res.status(403).json({ error: 'Invalid request origin.' });
+      return;
+    }
+    clearSessionCookie(req, res);
+    res.json({ ok: true });
+  });
+
+  app.get('/api/auth/me', (req, res) => {
+    const user = extractAuthUser(req);
+    if (!user) {
+      res.json({ user: null });
+      return;
+    }
+    setSessionCookie(req, res, createSessionToken(user.id));
+    res.json({ user });
   });
 
   app.put('/api/profile', requireAuth, (req: AuthenticatedRequest, res) => {

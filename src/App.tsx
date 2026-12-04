@@ -31,10 +31,12 @@ import {
   fetchCommunityScores,
   fetchUserScores,
   loginAccount,
+  logoutAccount,
   PASSWORD_MAX_LEN,
   PASSWORD_MIN_LEN,
   registerAccount,
   resetUserScoresInDb,
+  restoreSession,
   sanitizeCustomUsername,
   submitScoreToDb,
   updateUsernameInDb,
@@ -125,6 +127,8 @@ export default function App() {
   progressRef.current = progress;
   const authTokenRef = useRef(authToken);
   authTokenRef.current = authToken;
+  const userRef = useRef(user);
+  userRef.current = user;
 
   const showBanner = useCallback((message: string) => {
     if (bannerTimerRef.current) {
@@ -159,6 +163,19 @@ export default function App() {
   }, []);
 
   useEffect(() => {
+    let cancelled = false;
+    void restoreSession().then((restored) => {
+      if (cancelled || !restored) return;
+      setUser((prev) => prev ?? restored);
+      setCustomUsername(restored.username);
+      saveLocalUsername(restored.username);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  useEffect(() => {
     void refreshCommunityScores(authToken);
     const intervalId = window.setInterval(() => {
       void refreshCommunityScores(authToken);
@@ -178,10 +195,10 @@ export default function App() {
       window.removeEventListener('focus', handleFocus);
       document.removeEventListener('visibilitychange', handleVisibility);
     };
-  }, [authToken, refreshCommunityScores]);
+  }, [authToken, user?.id, refreshCommunityScores]);
 
   useEffect(() => {
-    if (!user || !authToken) return;
+    if (!user) return;
     let cancelled = false;
 
     void fetchUserScores(authToken)
@@ -293,7 +310,7 @@ export default function App() {
           setProgress(nextProg);
           saveProgress(nextProg);
 
-          if (authTokenRef.current) {
+          if (userRef.current) {
             resettingScoresRef.current = true;
             void resetUserScoresInDb(authTokenRef.current)
               .then((records) => {
@@ -397,7 +414,7 @@ export default function App() {
         return next;
       });
 
-      if (user && authToken) {
+      if (user) {
         setCommunityScores((prev) => {
           const cur = prev[gameId];
           const prevBest = cur?.bestScore ?? 0;
@@ -430,7 +447,7 @@ export default function App() {
 
   const handleSubmitPendingScore = useCallback(
     (gameId: GameId, score: number) => {
-      if (!authToken || score <= 0) return;
+      if (!user || score <= 0) return;
       void submitScoreToDb(authToken, gameId, score, true)
         .then((res) => {
           saveCachedCommunityScores(res.records);
@@ -441,7 +458,7 @@ export default function App() {
           console.error('Failed to submit score after sign in:', err);
         });
     },
-    [authToken, showBanner],
+    [user, authToken, showBanner],
   );
 
   const handleSaveUsername = useCallback(
@@ -452,7 +469,7 @@ export default function App() {
 
       sound.playTick();
 
-      if (user && authToken) {
+      if (user) {
         setSavingUsername(true);
         try {
           const res = await updateUsernameInDb(authToken, clean);
@@ -529,6 +546,9 @@ export default function App() {
 
   const handleSignOut = useCallback(() => {
     sound.playTick();
+    void logoutAccount(authTokenRef.current).finally(() => {
+      void refreshCommunityScores(null);
+    });
     syncedUsersRef.current.clear();
     const emptyProg: ArcadeProgress = { stats: createInitialStats() };
     setProgress(emptyProg);
@@ -538,7 +558,7 @@ export default function App() {
     setUser(null);
     setAuthToken(null);
     setEditingUsername(false);
-  }, []);
+  }, [refreshCommunityScores]);
 
   const handleAdminSubmit = useCallback(
     async (e: FormEvent) => {

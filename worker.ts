@@ -50,7 +50,9 @@ const PASSWORD_MAX_LEN = 128;
 const MAX_SCORE = 10_000_000;
 const MAX_PLAYS = 1_000_000;
 const MAX_TOTAL_SCORE = 1_000_000_000;
-const TOKEN_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const TOKEN_TTL_MS = 30 * 24 * 60 * 60 * 1000;
+const SESSION_MAX_AGE_SEC = 30 * 24 * 60 * 60;
+const SESSION_COOKIE_NAME = 'np_arcade_session';
 const MAX_BODY_BYTES = 64 * 1024;
 
 interface AuthUser {
@@ -72,14 +74,66 @@ interface PlayerScoreDTO {
   lastPlayedAt: string | null;
 }
 
-function jsonResponse(body: unknown, status = 200): Response {
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders?: Record<string, string>,
+): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
       'Cache-Control': 'no-store',
+      ...extraHeaders,
     },
   });
+}
+
+function isHttpsRequest(request: Request): boolean {
+  const proto = request.headers.get('x-forwarded-proto');
+  if (proto && proto.split(',')[0].trim() === 'https') return true;
+  return request.url.startsWith('https://');
+}
+
+function buildSessionSetCookie(request: Request, token: string, maxAgeSec: number): string {
+  const encoded = encodeURIComponent(token);
+  if (isHttpsRequest(request)) {
+    return `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; Secure; SameSite=None; Partitioned; Max-Age=${maxAgeSec}`;
+  }
+  return `${SESSION_COOKIE_NAME}=${encoded}; Path=/; HttpOnly; SameSite=Lax; Max-Age=${maxAgeSec}`;
+}
+
+function getCookieValue(request: Request, name: string): string | null {
+  const cookieHeader = request.headers.get('Cookie');
+  if (!cookieHeader) return null;
+  const parts = cookieHeader.split(';');
+  for (const part of parts) {
+    const eqIdx = part.indexOf('=');
+    if (eqIdx <= 0) continue;
+    const key = part.slice(0, eqIdx).trim();
+    if (key === name) {
+      return decodeURIComponent(part.slice(eqIdx + 1).trim());
+    }
+  }
+  return null;
+}
+
+function passesCsrfCheck(request: Request): boolean {
+  if (request.headers.get('X-Requested-With') === 'XMLHttpRequest') {
+    return true;
+  }
+  const origin = request.headers.get('Origin');
+  const expectedHost =
+    request.headers.get('X-Forwarded-Host')?.split(',')[0].trim() ||
+    request.headers.get('Host');
+  if (origin && expectedHost) {
+    try {
+      return new URL(origin).host === expectedHost;
+    } catch {
+      return false;
+    }
+  }
+  return false;
 }
 
 function sanitizeUsername(raw: unknown): string {
@@ -290,10 +344,7 @@ export class ArcadeDatabase extends DurableObject<Env> {
     return `${payloadB64}.${sig}`;
   }
 
-  private async verifySessionToken(request: Request): Promise<AuthUser | null> {
-    const authHeader = request.headers.get('Authorization') || '';
-    if (!authHeader.startsWith('Bearer ')) return null;
-    const token = authHeader.slice('Bearer '.length).trim();
+  private async verifyRawToken(token: string): Promise<AuthUser | null> {
     const dotIdx = token.indexOf('.');
     if (dotIdx <= 0) return null;
 
@@ -327,6 +378,28 @@ export class ArcadeDatabase extends DurableObject<Env> {
     } catch {
       return null;
     }
+  }
+
+  private async verifySessionRequest(request: Request): Promise<AuthUser | null> {
+    const authHeader = request.headers.get('Authorization') || '';
+    if (authHeader.startsWith('Bearer ')) {
+      const token = authHeader.slice('Bearer '.length).trim();
+      if (token) {
+        const user = await this.verifyRawToken(token);
+        if (user) return user;
+      }
+    }
+
+    const cookieToken = getCookieValue(request, SESSION_COOKIE_NAME);
+    if (!cookieToken) return null;
+
+    const isMutation = ['POST', 'PUT', 'PATCH', 'DELETE'].includes(
+      request.method.toUpperCase(),
+    );
+    if (isMutation && !passesCsrfCheck(request)) {
+      return null;
+    }
+    return this.verifyRawToken(cookieToken);
   }
 
   private getCommunityRecords(currentUserId: string | null): Record<string, CommunityRecordDTO> {
@@ -403,6 +476,10 @@ export class ArcadeDatabase extends DurableObject<Env> {
     const path = url.pathname;
     const method = request.method.toUpperCase();
 
+    if (path === '/api/health' && method === 'GET') {
+      return jsonResponse({ ok: true, backend: 'cloudflare-do-sqlite' });
+    }
+
     if (path === '/api/auth/register' && method === 'POST') {
       const body = await parseJsonBody<{ username?: unknown; password?: unknown }>(request);
       if (!body) return jsonResponse({ error: 'Invalid request body.' }, 400);
@@ -452,7 +529,9 @@ export class ArcadeDatabase extends DurableObject<Env> {
       }
 
       const token = await this.createSessionToken(id);
-      return jsonResponse({ user: { id, username }, token }, 201);
+      return jsonResponse({ user: { id, username }, token }, 201, {
+        'Set-Cookie': buildSessionSetCookie(request, token, SESSION_MAX_AGE_SEC),
+      });
     }
 
     if (path === '/api/auth/login' && method === 'POST') {
@@ -487,17 +566,33 @@ export class ArcadeDatabase extends DurableObject<Env> {
       }
 
       const token = await this.createSessionToken(row.id);
-      return jsonResponse({ user: { id: row.id, username: row.username }, token });
+      return jsonResponse({ user: { id: row.id, username: row.username }, token }, 200, {
+        'Set-Cookie': buildSessionSetCookie(request, token, SESSION_MAX_AGE_SEC),
+      });
+    }
+
+    if (path === '/api/auth/logout' && method === 'POST') {
+      if (!passesCsrfCheck(request)) {
+        return jsonResponse({ error: 'Invalid request origin.' }, 403);
+      }
+      return jsonResponse({ ok: true }, 200, {
+        'Set-Cookie': buildSessionSetCookie(request, '', 0),
+      });
     }
 
     if (path === '/api/auth/me' && method === 'GET') {
-      const user = await this.verifySessionToken(request);
-      if (!user) return jsonResponse({ error: 'Authentication required. Please sign in.' }, 401);
-      return jsonResponse({ user });
+      const user = await this.verifySessionRequest(request);
+      if (!user) {
+        return jsonResponse({ user: null });
+      }
+      const refreshedToken = await this.createSessionToken(user.id);
+      return jsonResponse({ user }, 200, {
+        'Set-Cookie': buildSessionSetCookie(request, refreshedToken, SESSION_MAX_AGE_SEC),
+      });
     }
 
     if (path === '/api/profile' && method === 'PUT') {
-      const user = await this.verifySessionToken(request);
+      const user = await this.verifySessionRequest(request);
       if (!user) return jsonResponse({ error: 'Authentication required. Please sign in.' }, 401);
 
       const body = await parseJsonBody<{ username?: unknown }>(request);
@@ -553,18 +648,18 @@ export class ArcadeDatabase extends DurableObject<Env> {
     }
 
     if (path === '/api/community-scores' && method === 'GET') {
-      const user = await this.verifySessionToken(request);
+      const user = await this.verifySessionRequest(request);
       return jsonResponse({ records: this.getCommunityRecords(user?.id ?? null) });
     }
 
     if (path === '/api/me/scores' && method === 'GET') {
-      const user = await this.verifySessionToken(request);
+      const user = await this.verifySessionRequest(request);
       if (!user) return jsonResponse({ error: 'Authentication required. Please sign in.' }, 401);
       return jsonResponse({ stats: this.getPlayerScores(user.id) });
     }
 
     if (path === '/api/scores' && method === 'POST') {
-      const user = await this.verifySessionToken(request);
+      const user = await this.verifySessionRequest(request);
       if (!user) return jsonResponse({ error: 'Authentication required. Please sign in.' }, 401);
 
       const body = await parseJsonBody<{
@@ -705,7 +800,7 @@ export class ArcadeDatabase extends DurableObject<Env> {
     }
 
     if (path === '/api/scores/reset' && method === 'POST') {
-      const user = await this.verifySessionToken(request);
+      const user = await this.verifySessionRequest(request);
       if (!user) return jsonResponse({ error: 'Authentication required. Please sign in.' }, 401);
 
       let records: Record<string, CommunityRecordDTO> = {};

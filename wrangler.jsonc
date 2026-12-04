@@ -2,7 +2,7 @@
   "$schema": "https://json.schemastore.org/wrangler.json",
   "name": "remix-north-pole-arcade",
   "main": "worker.ts",
-  "compatibility_date": "2026-12-03",
+  "compatibility_date": "2026-01-01",
   "assets": {
     "directory": "./dist",
     "binding": "ASSETS",
